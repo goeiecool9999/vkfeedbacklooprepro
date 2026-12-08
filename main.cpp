@@ -107,6 +107,7 @@ struct Config
   int grid = 10;                 // GRID: quads per row/column in each layer (1 = a single quad per layer)
   int scalePct = 18;             // SCALE: quad edge length in percent of clip space (200 = full screen when GRID=1)
   int mix = 0;                   // MIX=1: odd layers use additive blending with the feedback loop disabled instead of reading in the shader
+  int flBit = 1;                 // FLBIT=0: omit VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT from the in-pass barrier (what Cemu does)
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
 };
 
@@ -154,10 +155,11 @@ int main()
   cfg.barrierMode = envInt("BARRIER", 0);
   cfg.layers = envInt("LAYERS", 8);
   cfg.frames = envInt("FRAMES", 0);
+  cfg.flBit = envInt("FLBIT", 1);
   cfg.mix = envInt("MIX", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -1062,7 +1064,7 @@ int main()
         // the barrier between layers; the same masks Cemu uses inside a feedback loop render pass
         const VkAccessFlags dstAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
         const VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        const VkDependencyFlags depFlags = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
+        const VkDependencyFlags depFlags = VK_DEPENDENCY_BY_REGION_BIT | (cfg.flBit ? VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0);
         if (cfg.barrierMode == 0)
         {
           VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = dstAccess};
