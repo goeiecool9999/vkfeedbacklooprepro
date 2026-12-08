@@ -25,7 +25,7 @@ shaderc_shader_kind getShaderKind(const std::string& extension)
  * @param filePath   Path to the GLSL shader source file.
  * @return           The created VkShaderModule handle.
  */
-VkShaderModule createShaderModuleFromFile(VkDevice device, const std::string& filePath)
+VkShaderModule createShaderModuleFromFile(VkDevice device, const std::string& filePath, const std::vector<std::string>& defines = {})
 {
   // 1. Read the GLSL file contents
   std::ifstream file(filePath, std::ios::ate | std::ios::binary);
@@ -48,6 +48,8 @@ VkShaderModule createShaderModuleFromFile(VkDevice device, const std::string& fi
   // 3. Compile GLSL to SPIR-V using shaderc
   shaderc::Compiler compiler;
   shaderc::CompileOptions options;
+  for (auto& d : defines)
+    options.AddMacroDefinition(d);
 
   // Optional: Enable optimization or debugging symbols if needed
   // options.SetOptimizationLevel(shaderc_optimization_level_performance);
@@ -108,6 +110,13 @@ struct Config
   int scalePct = 18;             // SCALE: quad edge length in percent of clip space (200 = full screen when GRID=1)
   int mix = 0;                   // MIX=1: odd layers use additive blending with the feedback loop disabled instead of reading in the shader
   int flBit = 1;                 // FLBIT=0: omit VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT from the in-pass barrier (what Cemu does)
+  int mrt = 0;                   // MRT=1: 4 colour attachments (write mask 0 on slot 2) like the Cemu capture
+  int depth = 0;                 // DEPTH=1: LESS_EQUAL depth test (no writes), DEPTH=2: same with a feedback loop depth layout
+  int swz = 0;                   // SWZ=1: sample through an RG01 swizzled view (compare only R)
+  int pointSampler = 0;          // SAMPLER=1: texture() with a NEAREST sampler instead of texelFetch
+  int indexed = 0;               // INDEXED=1: vkCmdDrawIndexed
+  int rebind = 0;                // REBIND=1: rebind the (identical) descriptor set before every draw
+  int cemuBarrier = 0;           // CEMUBAR=1: use the exact stage/access masks of the Cemu in-pass barrier (incl. depth + fragment tests)
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
 };
 
@@ -157,9 +166,16 @@ int main()
   cfg.frames = envInt("FRAMES", 0);
   cfg.flBit = envInt("FLBIT", 1);
   cfg.mix = envInt("MIX", 0);
+  cfg.mrt = envInt("MRT", 0);
+  cfg.depth = envInt("DEPTH", 0);
+  cfg.swz = envInt("SWZ", 0);
+  cfg.pointSampler = envInt("SAMPLER", 0);
+  cfg.indexed = envInt("INDEXED", 0);
+  cfg.rebind = envInt("REBIND", 0);
+  cfg.cemuBarrier = envInt("CEMUBAR", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -419,6 +435,66 @@ int main()
   VkImageView truthImageView;
   VK_CHECK(vkCreateImageView(device, &truth_view_create_info, nullptr, &truthImageView));
 
+  const uint32_t nColor = cfg.mrt ? 4 : 1;
+  const bool hasDepth = cfg.depth > 0;
+  const VkFormat kExtraColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+  const VkImageLayout depthLayout = cfg.depth == 2 ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  auto makeAttachmentImage = [&](VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImageView& view)
+  {
+    VkImageCreateInfo ci = image_create_info;
+    ci.format = fmt;
+    ci.usage = usage;
+    VkImage img;
+    VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(device, img, &mr);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+      .memoryTypeIndex = findMemoryType(physDevice, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    VkDeviceMemory mem;
+    VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &mem));
+    vkBindImageMemory(device, img, mem, 0);
+    VkImageViewCreateInfo vi = image_view_create_info;
+    vi.image = img;
+    vi.format = fmt;
+    vi.subresourceRange.aspectMask = aspect;
+    VK_CHECK(vkCreateImageView(device, &vi, nullptr, &view));
+    return img;
+  };
+  VkImageView fbViews[5] = {backingImageView, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+  for (uint32_t i = 1; i < nColor; i++)
+    makeAttachmentImage(kExtraColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, VK_IMAGE_ASPECT_COLOR_BIT, fbViews[i]);
+  if (hasDepth)
+    makeAttachmentImage(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, VK_IMAGE_ASPECT_DEPTH_BIT, fbViews[nColor]);
+
+  // sampled view with a non-identity swizzle: R, G, 0, 1
+  VkImageView sampledView = backingImageView;
+  if (cfg.swz)
+  {
+    VkImageViewCreateInfo sv = image_view_create_info;
+    sv.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
+    VK_CHECK(vkCreateImageView(device, &sv, nullptr, &sampledView));
+  }
+
+  // index buffer for INDEXED=1
+  VkBuffer indexBuf;
+  {
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16, .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &indexBuf));
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(device, indexBuf, &mr);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+      .memoryTypeIndex = findMemoryType(physDevice, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    VkDeviceMemory mem;
+    VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &mem));
+    vkBindBufferMemory(device, indexBuf, mem, 0);
+    uint32_t* p;
+    VK_CHECK(vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, (void**)&p));
+    for (uint32_t i = 0; i < 4; i++)
+      p[i] = i;
+    vkUnmapMemory(device, mem);
+  }
+
   // host readback buffers
   const VkDeviceSize readbackSize = (VkDeviceSize)windowWidth * windowHeight * 8;
   VkBuffer readbackBuf[2];
@@ -466,6 +542,32 @@ int main()
     .preserveAttachmentCount = 0,
     .pPreserveAttachments = 0
   };
+  VkAttachmentDescription fbAtts[5];
+  VkAttachmentReference fbRefs[4];
+  VkAttachmentReference depthRef = {.attachment = nColor, .layout = depthLayout};
+  for (uint32_t i = 0; i < nColor; i++)
+  {
+    fbAtts[i] = attachmentDescription;
+    fbRefs[i] = backbuffer;
+    if (i > 0)
+    {
+      fbAtts[i].format = kExtraColorFormat;
+      fbAtts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      fbAtts[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+  }
+  if (hasDepth)
+  {
+    fbAtts[nColor] = attachmentDescription;
+    fbAtts[nColor].format = kDepthFormat;
+    fbAtts[nColor].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    fbAtts[nColor].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    fbAtts[nColor].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    fbAtts[nColor].finalLayout = depthLayout;
+  }
+  feedback_subpass.colorAttachmentCount = nColor;
+  feedback_subpass.pColorAttachments = fbRefs;
+  feedback_subpass.pDepthStencilAttachment = hasDepth ? &depthRef : nullptr;
   VkSubpassDependency subpassDependency{
     .srcSubpass = 0,
     .dstSubpass = 0,
@@ -475,12 +577,17 @@ int main()
     .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
     .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT
   };
+  if (hasDepth)
+  {
+    subpassDependency.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    subpassDependency.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  }
   VkRenderPassCreateInfo feedbackloopCreateInfo = {
     .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
     .pNext = nullptr,
     .flags = 0,
-    .attachmentCount = 1,
-    .pAttachments = &attachmentDescription,
+    .attachmentCount = nColor + (hasDepth ? 1u : 0u),
+    .pAttachments = fbAtts,
     .subpassCount = 1,
     .pSubpasses = &feedback_subpass,
     .dependencyCount = 1,
@@ -496,8 +603,8 @@ int main()
     .pNext = nullptr,
     .flags = 0,
     .renderPass = feedbackloopLayoutPass,
-    .attachmentCount = 1,
-    .pAttachments = &backingImageView,
+    .attachmentCount = nColor + (hasDepth ? 1u : 0u),
+    .pAttachments = fbViews,
     .width = windowWidth,
     .height = windowHeight,
     .layers = 1
@@ -507,7 +614,11 @@ int main()
 
 
   VkShaderModule feedbackVert = createShaderModuleFromFile(device, "feedback.vert");
-  VkShaderModule feedbackFrag = createShaderModuleFromFile(device, "feedback.frag");
+  VkShaderModule feedbackFrag = createShaderModuleFromFile(device, "feedback.frag", [&] {
+    std::vector<std::string> d;
+    if (cfg.pointSampler) d.push_back("USE_TEXTURE");
+    if (cfg.mrt) d.push_back("MRT");
+    return d; }());
   VkShaderModule truthFrag = createShaderModuleFromFile(device, "truth.frag");
 
   VkPipelineShaderStageCreateInfo shader_stage_create_info[2]{
@@ -688,11 +799,41 @@ int main()
     .dynamicStateCount = 1,
     .pDynamicStates = &feedbackLoopDynState
   };
-  VkFormat backingFormat = kBackingFormat;
+  VkFormat rtFormats[4] = {kBackingFormat, kExtraColorFormat, kExtraColorFormat, kExtraColorFormat};
   VkPipelineRenderingCreateInfo rendering_create_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-    .colorAttachmentCount = 1,
-    .pColorAttachmentFormats = &backingFormat
+    .colorAttachmentCount = nColor,
+    .pColorAttachmentFormats = rtFormats,
+    .depthAttachmentFormat = hasDepth ? kDepthFormat : VK_FORMAT_UNDEFINED
+  };
+  VkPipelineColorBlendAttachmentState mrtBlend[4];
+  VkPipelineColorBlendStateCreateInfo mrtBlendState;
+  VkPipelineDepthStencilStateCreateInfo dsState = {
+    .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+    .depthTestEnable = VK_TRUE,
+    .depthWriteEnable = VK_FALSE,
+    .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL
+  };
+  // pipelines used inside the feedback pass get all attachments; the reference/copy pipelines keep the single-target state
+  auto useFeedbackPassAttachments = [&](bool on)
+  {
+    if (on && (cfg.mrt || hasDepth))
+    {
+      for (uint32_t i = 0; i < nColor; i++)
+        mrtBlend[i] = color_blend_attachment_state;
+      if (nColor > 2)
+        mrtBlend[2].colorWriteMask = 0;
+      mrtBlendState = color_blend_state_create_info;
+      mrtBlendState.attachmentCount = nColor;
+      mrtBlendState.pAttachments = mrtBlend;
+      graphics_pipeline_create_info.pColorBlendState = &mrtBlendState;
+      graphics_pipeline_create_info.pDepthStencilState = hasDepth ? &dsState : nullptr;
+    }
+    else
+    {
+      graphics_pipeline_create_info.pColorBlendState = &color_blend_state_create_info;
+      graphics_pipeline_create_info.pDepthStencilState = nullptr;
+    }
   };
   if (cfg.dynamicState)
   {
@@ -705,7 +846,9 @@ int main()
     graphics_pipeline_create_info.renderPass = VK_NULL_HANDLE;
   }
   VkPipeline feedback_pipeline;
+  useFeedbackPassAttachments(true);
   VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphics_pipeline_create_info, nullptr, &feedback_pipeline));
+  useFeedbackPassAttachments(false);
   graphics_pipeline_create_info.pNext = nullptr;
   graphics_pipeline_create_info.pDynamicState = nullptr;
 
@@ -848,7 +991,9 @@ int main()
   graphics_pipeline_create_info.pNext = cfg.dynamicRendering ? (const void*)&rendering_create_info : nullptr;
   graphics_pipeline_create_info.pDynamicState = cfg.dynamicState ? &dynamic_state_create_info : nullptr;
   VkPipeline blend_in_feedback_pipeline;
+  useFeedbackPassAttachments(true);
   VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphics_pipeline_create_info, nullptr, &blend_in_feedback_pipeline));
+  useFeedbackPassAttachments(false);
   graphics_pipeline_create_info.pNext = nullptr;
   graphics_pipeline_create_info.pDynamicState = nullptr;
 
@@ -875,17 +1020,25 @@ int main()
   };
   VkSampler copy_sampler;
   vkCreateSampler(device, &copy_sampler_create_info, nullptr, &copy_sampler);
+  VkSampler fb_sampler = copy_sampler;
+  if (cfg.pointSampler)
+  {
+    VkSamplerCreateInfo pointInfo = copy_sampler_create_info;
+    pointInfo.magFilter = VK_FILTER_NEAREST;
+    pointInfo.minFilter = VK_FILTER_NEAREST;
+    VK_CHECK(vkCreateSampler(device, &pointInfo, nullptr, &fb_sampler));
+  }
 
   VkDescriptorPoolSize descriptor_pool_size = {
     .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-    .descriptorCount = 2
+    .descriptorCount = 3
   };
   VkDescriptorPoolCreateInfo descriptor_pool_create_info =
     {
     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
     .pNext = nullptr,
     .flags = 0,
-    .maxSets = 2,
+    .maxSets = 3,
     .poolSizeCount = 1,
     .pPoolSizes = &descriptor_pool_size
   };
@@ -931,6 +1084,12 @@ int main()
   VkDescriptorSet fb_descriptor_set;
   VK_CHECK(vkAllocateDescriptorSets(device, &fb_set_alloc_info, &fb_descriptor_set));
   descriptor_write.dstSet = fb_descriptor_set;
+  descriptor_image_info.sampler = fb_sampler;
+  descriptor_image_info.imageView = sampledView;
+  vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, nullptr);
+  VkDescriptorSet fb_descriptor_set2;
+  VK_CHECK(vkAllocateDescriptorSets(device, &fb_set_alloc_info, &fb_descriptor_set2));
+  descriptor_write.dstSet = fb_descriptor_set2;
   vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, nullptr);
 
 
@@ -1034,6 +1193,9 @@ int main()
     {
       const int gridSize = cfg.grid;
       const float cellSize = 2.0f / gridSize;
+      int drawNo = 0;
+      if (cfg.indexed)
+        vkCmdBindIndexBuffer(cmdBuf, indexBuf, 0, VK_INDEX_TYPE_UINT32);
       for (int layer = 0; layer < cfg.layers; layer++)
       {
         if (feedback && cfg.mix)
@@ -1052,8 +1214,16 @@ int main()
               -1.0f + row * cellSize + cellSize * 0.5f + (layer / 4) * 0.017f,
               cfg.scalePct / 100.0f
             };
+            if (feedback && cfg.rebind)
+            {
+              VkDescriptorSet ds = (drawNo++ & 1) ? fb_descriptor_set2 : fb_descriptor_set;
+              vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &ds, 0, nullptr);
+            }
             vkCmdPushConstants(cmdBuf, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), pc);
-            vkCmdDraw(cmdBuf, 4, 1, 0, 0);
+            if (cfg.indexed)
+              vkCmdDrawIndexed(cmdBuf, 4, 1, 0, 0, 0);
+            else
+              vkCmdDraw(cmdBuf, 4, 1, 0, 0);
           }
         }
         if (!feedback || layer == cfg.layers - 1)
@@ -1062,19 +1232,28 @@ int main()
         if (cfg.toggle)
           pfnSetFeedbackLoopEnable(cmdBuf, 0);
         // the barrier between layers; the same masks Cemu uses inside a feedback loop render pass
-        const VkAccessFlags dstAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        const VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        VkAccessFlags srcAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkAccessFlags dstAccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        if (cfg.cemuBarrier)
+        {
+          srcStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+          srcAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+          dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+          dstAccess |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
         const VkDependencyFlags depFlags = VK_DEPENDENCY_BY_REGION_BIT | (cfg.flBit ? VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0);
         if (cfg.barrierMode == 0)
         {
-          VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = dstAccess};
-          vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, dstStage, depFlags, 1, &mb, 0, nullptr, 0, nullptr);
+          VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = srcAccess, .dstAccessMask = dstAccess};
+          vkCmdPipelineBarrier(cmdBuf, srcStage, dstStage, depFlags, 1, &mb, 0, nullptr, 0, nullptr);
         }
         else if (cfg.barrierMode == 1)
         {
           VkImageMemoryBarrier ib = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .srcAccessMask = srcAccess,
             .dstAccessMask = dstAccess,
             .oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
             .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
@@ -1083,7 +1262,7 @@ int main()
             .image = backingImage,
             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
           };
-          vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, dstStage, depFlags, 0, nullptr, 0, nullptr, 1, &ib);
+          vkCmdPipelineBarrier(cmdBuf, srcStage, dstStage, depFlags, 0, nullptr, 0, nullptr, 1, &ib);
         }
         if (cfg.toggle)
           pfnSetFeedbackLoopEnable(cmdBuf, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1101,21 +1280,39 @@ int main()
       .clearValueCount = 0,
       .pClearValues = nullptr
     };
+    VkClearValue fbClears[5] = {};
+    fbClears[nColor].depthStencil = {1.0f, 0};
+    if (hasDepth)
+    {
+      render_pass_begin_info.clearValueCount = nColor + 1;
+      render_pass_begin_info.pClearValues = fbClears;
+    }
     if (cfg.dynamicRendering)
     {
-      VkRenderingAttachmentInfo colorAtt = {
+      VkRenderingAttachmentInfo colorAtt[4];
+      for (uint32_t i = 0; i < nColor; i++)
+        colorAtt[i] = {
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = fbViews[i],
+          .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+          .loadOp = i == 0 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE
+        };
+      VkRenderingAttachmentInfo depthAtt = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = backingImageView,
-        .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE
+        .imageView = fbViews[nColor],
+        .imageLayout = depthLayout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue = fbClears[nColor]
       };
       VkRenderingInfo ri = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = fullArea,
         .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &colorAtt
+        .colorAttachmentCount = nColor,
+        .pColorAttachments = colorAtt,
+        .pDepthAttachment = hasDepth ? &depthAtt : nullptr
       };
       vkCmdBeginRendering(cmdBuf, &ri);
     }
@@ -1130,6 +1327,8 @@ int main()
       vkCmdEndRendering(cmdBuf);
     else
       vkCmdEndRenderPass(cmdBuf);
+    render_pass_begin_info.clearValueCount = 0;
+    render_pass_begin_info.pClearValues = nullptr;
 
     // feedback image -> host
     VkImageMemoryBarrier toTransfer = {
