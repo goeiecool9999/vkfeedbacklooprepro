@@ -8,12 +8,15 @@ layout(location = 2) out vec4 out2;
 layout(location = 3) out vec4 out3;
 #endif
 
-// read-modify-write through the feedback loop: every covering draw adds 1
+// read-modify-write through the feedback loop: every covering draw adds 1.
+// SHIFT_X/SHIFT_Y read a neighbouring pixel instead of the one being written
 void main() {
+    ivec2 size = textureSize(prevColor, 0);
+    ivec2 c = clamp(ivec2(gl_FragCoord.xy) + ivec2(SHIFT_X, SHIFT_Y), ivec2(0), size - 1);
 #ifdef USE_TEXTURE
-    vec4 prev = texture(prevColor, gl_FragCoord.xy / vec2(textureSize(prevColor, 0)));
+    vec4 prev = texture(prevColor, (vec2(c) + 0.5) / vec2(size));
 #else
-    vec4 prev = texelFetch(prevColor, ivec2(gl_FragCoord.xy), 0);
+    vec4 prev = texelFetch(prevColor, c, 0);
 #endif
     outColor = prev + vec4(1.0);
 #ifdef MRT
