@@ -478,10 +478,12 @@ int main()
     return img;
   };
   VkImageView fbViews[5] = {backingImageView, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkImage extraImg[4] = {};
+  VkImage depthImg = VK_NULL_HANDLE;
   for (uint32_t i = 1; i < nColor; i++)
-    makeAttachmentImage(kExtraColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, VK_IMAGE_ASPECT_COLOR_BIT, fbViews[i]);
+    extraImg[i] = makeAttachmentImage(kExtraColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, fbViews[i]);
   if (hasDepth)
-    makeAttachmentImage(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, VK_IMAGE_ASPECT_DEPTH_BIT, fbViews[nColor]);
+    depthImg = makeAttachmentImage(kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, VK_IMAGE_ASPECT_DEPTH_BIT, fbViews[nColor]);
 
   // sampled view with a non-identity swizzle: R, G, 0, 1
   VkImageView sampledView = backingImageView;
@@ -529,6 +531,23 @@ int main()
     VK_CHECK(vkMapMemory(device, readbackMem[i], 0, VK_WHOLE_SIZE, 0, (void**)&readbackPtr[i]));
   }
 
+  // readback of the extra colour attachments (each draw writes its layer index there)
+  uint8_t* extraPtr[4] = {};
+  VkBuffer extraBuf[4] = {};
+  for (uint32_t i = 1; i < nColor; i++)
+  {
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)windowWidth * windowHeight * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &extraBuf[i]));
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(device, extraBuf[i], &mr);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+      .memoryTypeIndex = findMemoryType(physDevice, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    VkDeviceMemory mem;
+    VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &mem));
+    vkBindBufferMemory(device, extraBuf[i], mem, 0);
+    VK_CHECK(vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, (void**)&extraPtr[i]));
+  }
+
   VkRenderPass feedbackloopLayoutPass = VK_NULL_HANDLE;
   VkAttachmentDescription attachmentDescription = {
     .flags = 0,
@@ -569,7 +588,7 @@ int main()
     if (i > 0)
     {
       fbAtts[i].format = kExtraColorFormat;
-      fbAtts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      fbAtts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
       fbAtts[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
   }
@@ -701,7 +720,7 @@ int main()
   {
     .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
     .offset = 0,
-    .size = 24
+    .size = 32
   };
   VkPipelineLayoutCreateInfo pipeline_layout_create_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1237,13 +1256,13 @@ int main()
         {
           for (int col = 0; col < gridSize; ++col)
           {
-            struct { float ox, oy, sx, sy; int shx, shy; } pc = {
+            struct { float ox, oy, sx, sy; int shx, shy; int layer, pad; } pc = {
               -1.0f + col * cellSize + cellSize * 0.5f + (layer % 4) * 0.023f,
               -1.0f + row * cellSize + cellSize * 0.5f + (layer / 4) * 0.017f,
-              cfg.scalePct / 100.0f, cfg.scalePct / 100.0f, cfg.shiftX, cfg.shiftY
+              cfg.scalePct / 100.0f, cfg.scalePct / 100.0f, cfg.shiftX, cfg.shiftY, layer, 0
             };
             if (cfg.halves)
-              pc = {(layer & 1) ? 0.5f : -0.5f, 0.0f, 1.0f, 2.0f, (layer & 1) ? -windowWidth / 2 : windowWidth / 2, 0};
+              pc = {(layer & 1) ? 0.5f : -0.5f, 0.0f, 1.0f, 2.0f, (layer & 1) ? -windowWidth / 2 : windowWidth / 2, 0, layer, 0};
             if (feedback && cfg.rebind)
             {
               VkDescriptorSet ds = (drawNo++ & 1) ? fb_descriptor_set2 : fb_descriptor_set;
@@ -1299,6 +1318,22 @@ int main()
       }
     };
 
+    // extra attachments start undefined every frame (needed for dynamic rendering, harmless otherwise)
+    {
+      VkImageMemoryBarrier pre[5];
+      uint32_t n = 0;
+      for (uint32_t i = 1; i < nColor; i++)
+        pre[n++] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = extraImg[i], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      if (hasDepth)
+        pre[n++] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = depthLayout,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = depthImg, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+      if (n)
+        vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, n, pre);
+    }
+
     // ---- feedback loop pass
     VkRenderPassBeginInfo render_pass_begin_info =
     {
@@ -1312,9 +1347,9 @@ int main()
     };
     VkClearValue fbClears[5] = {};
     fbClears[nColor].depthStencil = {1.0f, 0};
-    if (hasDepth)
+    if (hasDepth || nColor > 1)
     {
-      render_pass_begin_info.clearValueCount = nColor + 1;
+      render_pass_begin_info.clearValueCount = nColor + (hasDepth ? 1 : 0);
       render_pass_begin_info.pClearValues = fbClears;
     }
     if (cfg.dynamicRendering)
@@ -1327,7 +1362,7 @@ int main()
           .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
           .imageView = a < 0 ? VK_NULL_HANDLE : fbViews[a],
           .imageLayout = a < 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-          .loadOp = a <= 0 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+          .loadOp = a <= 0 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
           .storeOp = VK_ATTACHMENT_STORE_OP_STORE
         };
       }
@@ -1381,6 +1416,13 @@ int main()
       .imageExtent = {windowWidth, windowHeight, 1}
     };
     vkCmdCopyImageToBuffer(cmdBuf, backingImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf[0], 1, &copyRegion);
+    for (uint32_t i = 1; i < nColor; i++)
+    {
+      VkImageMemoryBarrier eb = toTransfer;
+      eb.image = extraImg[i];
+      vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &eb);
+      vkCmdCopyImageToBuffer(cmdBuf, extraImg[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, extraBuf[i], 1, &copyRegion);
+    }
     VkImageMemoryBarrier backToSampled = toTransfer;
     backToSampled.srcAccessMask = 0;
     backToSampled.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1493,6 +1535,53 @@ int main()
               sim[(size_t)y * windowWidth + x] = old[(size_t)sy * windowWidth + sx] + 1.0f;
             }
         }
+      }
+      // extra attachments: each pixel must hold the index of the last layer that covered it
+      static std::vector<int> lastLayer;
+      if (nColor > 1 && lastLayer.empty())
+      {
+        lastLayer.assign((size_t)windowWidth * windowHeight, -1);
+        const float cell = 2.0f / cfg.grid;
+        for (int layer = 0; layer < cfg.layers; layer++)
+          for (int row = 0; row < cfg.grid; row++)
+            for (int col = 0; col < cfg.grid; col++)
+            {
+              float cx = -1.0f + col * cell + cell * 0.5f + (layer % 4) * 0.023f, cy = -1.0f + row * cell + cell * 0.5f + (layer / 4) * 0.017f;
+              float hx = cfg.scalePct / 100.0f * 0.5f, hy = hx;
+              if (cfg.halves)
+              {
+                cx = (layer & 1) ? 0.5f : -0.5f; cy = 0.0f; hx = 0.5f; hy = 1.0f;
+              }
+              int x0 = std::max(0, (int)std::floor((cx - hx + 1) * 0.5f * windowWidth - 0.5f)), x1 = std::min(windowWidth - 1, (int)std::ceil((cx + hx + 1) * 0.5f * windowWidth));
+              int y0 = std::max(0, (int)std::floor((cy - hy + 1) * 0.5f * windowHeight - 0.5f)), y1 = std::min(windowHeight - 1, (int)std::ceil((cy + hy + 1) * 0.5f * windowHeight));
+              for (int y = y0; y <= y1; y++)
+                for (int x = x0; x <= x1; x++)
+                {
+                  float px = x + 0.5f, py = y + 0.5f;
+                  if (px >= (cx - hx + 1) * 0.5f * windowWidth && px < (cx + hx + 1) * 0.5f * windowWidth && py >= (cy - hy + 1) * 0.5f * windowHeight && py < (cy + hy + 1) * 0.5f * windowHeight)
+                    lastLayer[(size_t)y * windowWidth + x] = layer;
+                }
+            }
+      }
+      for (uint32_t att = 1; att < nColor; att++)
+      {
+        if (cfg.mrt == 1 && (int)att == cfg.maskSlot)
+          continue; // write mask 0, never written
+        size_t bad = 0;
+        int bx = -1, by = -1, got = 0, want = 0;
+        for (int y = 0; y < windowHeight; y++)
+          for (int x = 0; x < windowWidth; x++)
+          {
+            int ll = lastLayer[(size_t)y * windowWidth + x];
+            int expect = ll < 0 ? 0 : ll % 250 + 1;
+            int actual = extraPtr[att][((size_t)y * windowWidth + x) * 4];
+            if (actual != expect)
+            {
+              if (!bad++) { bx = x; by = y; got = actual; want = expect; }
+            }
+          }
+        if (bad)
+          printf("frame %d: ATTACHMENT %u MISMATCH wrong=%zu, first at (%d,%d): got layer-code %d expected %d\n", frameNo, att, bad, bx, by, got, want);
       }
       size_t lost = 0, extra = 0;
       int firstX = -1, firstY = -1;

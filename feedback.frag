@@ -1,6 +1,7 @@
 #version 450
 
 layout(location = 0) flat in ivec2 vShift;
+layout(location = 1) flat in int vLayer;
 layout(binding = 0) uniform sampler2D prevColor;
 layout(location = 0) out vec4 outColor;
 #ifdef MRT_CEMU
@@ -25,14 +26,16 @@ void main() {
     vec4 prev = texelFetch(prevColor, c, 0);
 #endif
     outColor = prev + vec4(1.0);
+    // layer index as an exact 8-bit value, checked by the host
+    float code = float(vLayer % 250 + 1) / 255.0;
 #ifdef MRT_CEMU
-    out1 = vec4(0.25);
-    out3 = vec4(0.75);
-    out5 = vec4(0.125);
+    out1 = vec4(code);
+    out3 = vec4(code);
+    out5 = vec4(code);
 #endif
 #ifdef MRT
-    out1 = vec4(0.25);
-    out2 = vec4(0.5);
-    out3 = vec4(0.75);
+    out1 = vec4(code);
+    out2 = vec4(code);
+    out3 = vec4(code);
 #endif
 }
