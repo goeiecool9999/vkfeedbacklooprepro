@@ -120,6 +120,7 @@ struct Config
   int depth = 0;                 // DEPTH=1: LESS_EQUAL depth test (no writes), DEPTH=2: same with a feedback loop depth layout
   int swz = 0;                   // SWZ=1: sample through an RG01 swizzled view (compare only R)
   int pointSampler = 0;          // SAMPLER=1: texture() with a NEAREST sampler instead of texelFetch
+  int overlap = 1;               // OVERLAP=N: N fully overlapping instances inside each draw (intra-draw read-after-write; reference blends in order)
   int indexed = 0;               // INDEXED=1: vkCmdDrawIndexed
   int maskSlot = 2;              // MASKSLOT=n: colour write mask 0 on slot n (-1 = none), only with MRT=1
   int shiftX = 0;                // SHIFTX/SHIFTY: sample the pixel at (x+SHIFTX, y+SHIFTY) instead of the same pixel (needs GRID=1, MIX=0; reference is simulated on the CPU)
@@ -184,12 +185,13 @@ int main()
   cfg.rebind = envInt("REBIND", 0);
   cfg.maskSlot = envInt("MASKSLOT", 2);
   cfg.halves = envInt("HALVES", 0);
+  cfg.overlap = std::max(1, envInt("OVERLAP", 1));
   cfg.shiftX = envInt("SHIFTX", 0);
   cfg.shiftY = envInt("SHIFTY", 0);
   cfg.cemuBarrier = envInt("CEMUBAR", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d HALVES=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY, cfg.halves);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d HALVES=%d OVERLAP=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY, cfg.halves, cfg.overlap);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -1270,9 +1272,9 @@ int main()
             }
             vkCmdPushConstants(cmdBuf, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
             if (cfg.indexed)
-              vkCmdDrawIndexed(cmdBuf, 4, 1, 0, 0, 0);
+              vkCmdDrawIndexed(cmdBuf, 4, cfg.overlap, 0, 0, 0);
             else
-              vkCmdDraw(cmdBuf, 4, 1, 0, 0);
+              vkCmdDraw(cmdBuf, 4, cfg.overlap, 0, 0);
           }
         }
         if (!feedback || layer == cfg.layers - 1)
