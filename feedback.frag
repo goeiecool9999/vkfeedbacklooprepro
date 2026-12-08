@@ -3,6 +3,11 @@
 layout(location = 0) flat in ivec2 vShift;
 layout(binding = 0) uniform sampler2D prevColor;
 layout(location = 0) out vec4 outColor;
+#ifdef MRT_CEMU
+layout(location = 1) out vec4 out1;
+layout(location = 3) out vec4 out3;
+layout(location = 5) out vec4 out5;
+#endif
 #ifdef MRT
 layout(location = 1) out vec4 out1;
 layout(location = 2) out vec4 out2;
@@ -20,6 +25,11 @@ void main() {
     vec4 prev = texelFetch(prevColor, c, 0);
 #endif
     outColor = prev + vec4(1.0);
+#ifdef MRT_CEMU
+    out1 = vec4(0.25);
+    out3 = vec4(0.75);
+    out5 = vec4(0.125);
+#endif
 #ifdef MRT
     out1 = vec4(0.25);
     out2 = vec4(0.5);

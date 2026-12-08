@@ -116,7 +116,7 @@ struct Config
   int scalePct = 18;             // SCALE: quad edge length in percent of clip space (200 = full screen when GRID=1)
   int mix = 0;                   // MIX=1: odd layers use additive blending with the feedback loop disabled instead of reading in the shader
   int flBit = 1;                 // FLBIT=0: omit VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT from the in-pass barrier (what Cemu does)
-  int mrt = 0;                   // MRT=1: 4 colour attachments (write mask 0 on slot 2) like the Cemu capture
+  int mrt = 0;                   // MRT=1: 4 colour attachments (write mask 0 on slot 2); MRT=2: Cemu capture layout, 8 slots [0,1,UNUSED,2,UNUSED,3,UNUSED,UNUSED] with the shader writing locations 0,1,3,5
   int depth = 0;                 // DEPTH=1: LESS_EQUAL depth test (no writes), DEPTH=2: same with a feedback loop depth layout
   int swz = 0;                   // SWZ=1: sample through an RG01 swizzled view (compare only R)
   int pointSampler = 0;          // SAMPLER=1: texture() with a NEAREST sampler instead of texelFetch
@@ -450,6 +450,8 @@ int main()
   VK_CHECK(vkCreateImageView(device, &truth_view_create_info, nullptr, &truthImageView));
 
   const uint32_t nColor = cfg.mrt ? 4 : 1;
+  const uint32_t nSlots = cfg.mrt == 2 ? 8 : nColor;
+  const int slotAtt[8] = {0, 1, -1, 2, -1, 3, -1, -1};
   const bool hasDepth = cfg.depth > 0;
   const VkFormat kExtraColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
   const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
@@ -557,7 +559,7 @@ int main()
     .pPreserveAttachments = 0
   };
   VkAttachmentDescription fbAtts[5];
-  VkAttachmentReference fbRefs[4];
+  VkAttachmentReference fbRefs[8];
   VkAttachmentReference depthRef = {.attachment = nColor, .layout = depthLayout};
   for (uint32_t i = 0; i < nColor; i++)
   {
@@ -580,7 +582,10 @@ int main()
     fbAtts[nColor].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     fbAtts[nColor].finalLayout = depthLayout;
   }
-  feedback_subpass.colorAttachmentCount = nColor;
+  if (cfg.mrt == 2)
+    for (uint32_t i = 0; i < 8; i++)
+      fbRefs[i] = slotAtt[i] < 0 ? VkAttachmentReference{VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED} : VkAttachmentReference{(uint32_t)slotAtt[i], backbuffer.layout};
+  feedback_subpass.colorAttachmentCount = nSlots;
   feedback_subpass.pColorAttachments = fbRefs;
   feedback_subpass.pDepthStencilAttachment = hasDepth ? &depthRef : nullptr;
   VkSubpassDependency subpassDependency{
@@ -632,7 +637,8 @@ int main()
   VkShaderModule feedbackFrag = createShaderModuleFromFile(device, "feedback.frag", [&] {
     std::vector<std::string> d;
     if (cfg.pointSampler) d.push_back("USE_TEXTURE");
-    if (cfg.mrt) d.push_back("MRT");
+    if (cfg.mrt == 1) d.push_back("MRT");
+    if (cfg.mrt == 2) d.push_back("MRT_CEMU");
     return d; }());
   VkShaderModule truthFrag = createShaderModuleFromFile(device, "truth.frag");
 
@@ -814,14 +820,17 @@ int main()
     .dynamicStateCount = 1,
     .pDynamicStates = &feedbackLoopDynState
   };
-  VkFormat rtFormats[4] = {kBackingFormat, kExtraColorFormat, kExtraColorFormat, kExtraColorFormat};
+  VkFormat rtFormats[8] = {kBackingFormat, kExtraColorFormat, kExtraColorFormat, kExtraColorFormat};
+  if (cfg.mrt == 2)
+    for (uint32_t i = 0; i < 8; i++)
+      rtFormats[i] = slotAtt[i] < 0 ? VK_FORMAT_UNDEFINED : (slotAtt[i] == 0 ? kBackingFormat : kExtraColorFormat);
   VkPipelineRenderingCreateInfo rendering_create_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-    .colorAttachmentCount = nColor,
+    .colorAttachmentCount = nSlots,
     .pColorAttachmentFormats = rtFormats,
     .depthAttachmentFormat = hasDepth ? kDepthFormat : VK_FORMAT_UNDEFINED
   };
-  VkPipelineColorBlendAttachmentState mrtBlend[4];
+  VkPipelineColorBlendAttachmentState mrtBlend[8];
   VkPipelineColorBlendStateCreateInfo mrtBlendState;
   VkPipelineDepthStencilStateCreateInfo dsState = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
@@ -834,12 +843,16 @@ int main()
   {
     if (on && (cfg.mrt || hasDepth))
     {
-      for (uint32_t i = 0; i < nColor; i++)
+      for (uint32_t i = 0; i < nSlots; i++)
+      {
         mrtBlend[i] = color_blend_attachment_state;
-      if (cfg.maskSlot >= 0 && (uint32_t)cfg.maskSlot < nColor)
+        if (cfg.mrt == 2 && slotAtt[i] < 0)
+          mrtBlend[i].colorWriteMask = 0;
+      }
+      if (cfg.mrt != 2 && cfg.maskSlot >= 0 && (uint32_t)cfg.maskSlot < nColor)
         mrtBlend[cfg.maskSlot].colorWriteMask = 0;
       mrtBlendState = color_blend_state_create_info;
-      mrtBlendState.attachmentCount = nColor;
+      mrtBlendState.attachmentCount = nSlots;
       mrtBlendState.pAttachments = mrtBlend;
       graphics_pipeline_create_info.pColorBlendState = &mrtBlendState;
       graphics_pipeline_create_info.pDepthStencilState = hasDepth ? &dsState : nullptr;
@@ -1306,15 +1319,18 @@ int main()
     }
     if (cfg.dynamicRendering)
     {
-      VkRenderingAttachmentInfo colorAtt[4];
-      for (uint32_t i = 0; i < nColor; i++)
+      VkRenderingAttachmentInfo colorAtt[8];
+      for (uint32_t i = 0; i < nSlots; i++)
+      {
+        const int a = cfg.mrt == 2 ? slotAtt[i] : (int)i;
         colorAtt[i] = {
           .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-          .imageView = fbViews[i],
-          .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-          .loadOp = i == 0 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+          .imageView = a < 0 ? VK_NULL_HANDLE : fbViews[a],
+          .imageLayout = a < 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+          .loadOp = a <= 0 ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
           .storeOp = VK_ATTACHMENT_STORE_OP_STORE
         };
+      }
       VkRenderingAttachmentInfo depthAtt = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = fbViews[nColor],
@@ -1327,7 +1343,7 @@ int main()
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = fullArea,
         .layerCount = 1,
-        .colorAttachmentCount = nColor,
+        .colorAttachmentCount = nSlots,
         .pColorAttachments = colorAtt,
         .pDepthAttachment = hasDepth ? &depthAtt : nullptr
       };
