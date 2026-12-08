@@ -49,7 +49,13 @@ VkShaderModule createShaderModuleFromFile(VkDevice device, const std::string& fi
   shaderc::Compiler compiler;
   shaderc::CompileOptions options;
   for (auto& d : defines)
-    options.AddMacroDefinition(d);
+  {
+    size_t eq = d.find('=');
+    if (eq == std::string::npos)
+      options.AddMacroDefinition(d);
+    else
+      options.AddMacroDefinition(d.substr(0, eq), d.substr(eq + 1));
+  }
 
   // Optional: Enable optimization or debugging symbols if needed
   // options.SetOptimizationLevel(shaderc_optimization_level_performance);
