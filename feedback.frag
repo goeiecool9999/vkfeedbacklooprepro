@@ -25,6 +25,11 @@ void main() {
 #else
     vec4 prev = texelFetch(prevColor, c, 0);
 #endif
+#ifdef DISCARD_PX
+    // after the sample, like the alpha test in the Cemu shader
+    if ((int(gl_FragCoord.x) * 7 + int(gl_FragCoord.y) * 13 + vLayer * 5) % 11 == 0)
+        discard;
+#endif
     outColor = prev + vec4(1.0);
     // layer index as an exact 8-bit value, checked by the host
     float code = float(vLayer % 250 + 1) / 255.0;
