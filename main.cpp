@@ -115,6 +115,7 @@ struct Config
   int swz = 0;                   // SWZ=1: sample through an RG01 swizzled view (compare only R)
   int pointSampler = 0;          // SAMPLER=1: texture() with a NEAREST sampler instead of texelFetch
   int indexed = 0;               // INDEXED=1: vkCmdDrawIndexed
+  int maskSlot = 2;              // MASKSLOT=n: colour write mask 0 on slot n (-1 = none), only with MRT=1
   int rebind = 0;                // REBIND=1: rebind the (identical) descriptor set before every draw
   int cemuBarrier = 0;           // CEMUBAR=1: use the exact stage/access masks of the Cemu in-pass barrier (incl. depth + fragment tests)
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
@@ -172,10 +173,11 @@ int main()
   cfg.pointSampler = envInt("SAMPLER", 0);
   cfg.indexed = envInt("INDEXED", 0);
   cfg.rebind = envInt("REBIND", 0);
+  cfg.maskSlot = envInt("MASKSLOT", 2);
   cfg.cemuBarrier = envInt("CEMUBAR", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -821,8 +823,8 @@ int main()
     {
       for (uint32_t i = 0; i < nColor; i++)
         mrtBlend[i] = color_blend_attachment_state;
-      if (nColor > 2)
-        mrtBlend[2].colorWriteMask = 0;
+      if (cfg.maskSlot >= 0 && (uint32_t)cfg.maskSlot < nColor)
+        mrtBlend[cfg.maskSlot].colorWriteMask = 0;
       mrtBlendState = color_blend_state_create_info;
       mrtBlendState.attachmentCount = nColor;
       mrtBlendState.pAttachments = mrtBlend;
