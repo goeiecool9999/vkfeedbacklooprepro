@@ -124,6 +124,7 @@ struct Config
   int maskSlot = 2;              // MASKSLOT=n: colour write mask 0 on slot n (-1 = none), only with MRT=1
   int shiftX = 0;                // SHIFTX/SHIFTY: sample the pixel at (x+SHIFTX, y+SHIFTY) instead of the same pixel (needs GRID=1, MIX=0; reference is simulated on the CPU)
   int shiftY = 0;
+  int halves = 0;                // HALVES=1 (GRID=1, MIX=0): even layers write the left half reading the right half (x+W/2), odd layers the reverse; no intra-draw race, CPU-simulated reference
   int rebind = 0;                // REBIND=1: rebind the (identical) descriptor set before every draw
   int cemuBarrier = 0;           // CEMUBAR=1: use the exact stage/access masks of the Cemu in-pass barrier (incl. depth + fragment tests)
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
@@ -182,12 +183,13 @@ int main()
   cfg.indexed = envInt("INDEXED", 0);
   cfg.rebind = envInt("REBIND", 0);
   cfg.maskSlot = envInt("MASKSLOT", 2);
+  cfg.halves = envInt("HALVES", 0);
   cfg.shiftX = envInt("SHIFTX", 0);
   cfg.shiftY = envInt("SHIFTY", 0);
   cfg.cemuBarrier = envInt("CEMUBAR", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d HALVES=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY, cfg.halves);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -631,8 +633,6 @@ int main()
     std::vector<std::string> d;
     if (cfg.pointSampler) d.push_back("USE_TEXTURE");
     if (cfg.mrt) d.push_back("MRT");
-    d.push_back("SHIFT_X=" + std::to_string(cfg.shiftX));
-    d.push_back("SHIFT_Y=" + std::to_string(cfg.shiftY));
     return d; }());
   VkShaderModule truthFrag = createShaderModuleFromFile(device, "truth.frag");
 
@@ -695,7 +695,7 @@ int main()
   {
     .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
     .offset = 0,
-    .size = 12
+    .size = 24
   };
   VkPipelineLayoutCreateInfo pipeline_layout_create_info = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1224,17 +1224,19 @@ int main()
         {
           for (int col = 0; col < gridSize; ++col)
           {
-            float pc[3] = {
+            struct { float ox, oy, sx, sy; int shx, shy; } pc = {
               -1.0f + col * cellSize + cellSize * 0.5f + (layer % 4) * 0.023f,
               -1.0f + row * cellSize + cellSize * 0.5f + (layer / 4) * 0.017f,
-              cfg.scalePct / 100.0f
+              cfg.scalePct / 100.0f, cfg.scalePct / 100.0f, cfg.shiftX, cfg.shiftY
             };
+            if (cfg.halves)
+              pc = {(layer & 1) ? 0.5f : -0.5f, 0.0f, 1.0f, 2.0f, (layer & 1) ? -windowWidth / 2 : windowWidth / 2, 0};
             if (feedback && cfg.rebind)
             {
               VkDescriptorSet ds = (drawNo++ & 1) ? fb_descriptor_set2 : fb_descriptor_set;
               vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &ds, 0, nullptr);
             }
-            vkCmdPushConstants(cmdBuf, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), pc);
+            vkCmdPushConstants(cmdBuf, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
             if (cfg.indexed)
               vkCmdDrawIndexed(cmdBuf, 4, 1, 0, 0, 0);
             else
@@ -1450,22 +1452,28 @@ int main()
       const uint16_t* a = (const uint16_t*)readbackPtr[0];
       const uint16_t* b = (const uint16_t*)readbackPtr[1];
       static std::vector<float> sim;
-      const bool useSim = (cfg.shiftX || cfg.shiftY) && cfg.grid == 1 && !cfg.mix;
+      const bool useSim = (cfg.shiftX || cfg.shiftY || cfg.halves) && cfg.grid == 1 && !cfg.mix;
       if (useSim && sim.empty())
       {
         sim.assign((size_t)windowWidth * windowHeight, 0.0f);
         std::vector<float> old;
         for (int layer = 0; layer < cfg.layers; layer++)
         {
-          const float cx = 0.0f + (layer % 4) * 0.023f, cy = 0.0f + (layer / 4) * 0.017f, h = cfg.scalePct / 100.0f * 0.5f;
+          float cx = 0.0f + (layer % 4) * 0.023f, cy = 0.0f + (layer / 4) * 0.017f, hx = cfg.scalePct / 100.0f * 0.5f, hy = hx;
+          int shx = cfg.shiftX, shy = cfg.shiftY;
+          if (cfg.halves)
+          {
+            cx = (layer & 1) ? 0.5f : -0.5f; cy = 0.0f; hx = 0.5f; hy = 1.0f;
+            shx = (layer & 1) ? -windowWidth / 2 : windowWidth / 2; shy = 0;
+          }
           old = sim;
           for (int y = 0; y < windowHeight; y++)
             for (int x = 0; x < windowWidth; x++)
             {
               float px = x + 0.5f, py = y + 0.5f;
-              if (px < (cx - h + 1) * 0.5f * windowWidth || px >= (cx + h + 1) * 0.5f * windowWidth) continue;
-              if (py < (cy - h + 1) * 0.5f * windowHeight || py >= (cy + h + 1) * 0.5f * windowHeight) continue;
-              int sx = std::clamp(x + cfg.shiftX, 0, windowWidth - 1), sy = std::clamp(y + cfg.shiftY, 0, windowHeight - 1);
+              if (px < (cx - hx + 1) * 0.5f * windowWidth || px >= (cx + hx + 1) * 0.5f * windowWidth) continue;
+              if (py < (cy - hy + 1) * 0.5f * windowHeight || py >= (cy + hy + 1) * 0.5f * windowHeight) continue;
+              int sx = std::clamp(x + shx, 0, windowWidth - 1), sy = std::clamp(y + shy, 0, windowHeight - 1);
               sim[(size_t)y * windowWidth + x] = old[(size_t)sy * windowWidth + sx] + 1.0f;
             }
         }

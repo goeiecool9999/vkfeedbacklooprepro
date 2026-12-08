@@ -1,5 +1,6 @@
 #version 450
 
+layout(location = 0) flat in ivec2 vShift;
 layout(binding = 0) uniform sampler2D prevColor;
 layout(location = 0) out vec4 outColor;
 #ifdef MRT
@@ -9,10 +10,10 @@ layout(location = 3) out vec4 out3;
 #endif
 
 // read-modify-write through the feedback loop: every covering draw adds 1.
-// SHIFT_X/SHIFT_Y read a neighbouring pixel instead of the one being written
+// vShift (push constant) reads a neighbouring pixel instead of the one being written
 void main() {
     ivec2 size = textureSize(prevColor, 0);
-    ivec2 c = clamp(ivec2(gl_FragCoord.xy) + ivec2(SHIFT_X, SHIFT_Y), ivec2(0), size - 1);
+    ivec2 c = clamp(ivec2(gl_FragCoord.xy) + vShift, ivec2(0), size - 1);
 #ifdef USE_TEXTURE
     vec4 prev = texture(prevColor, (vec2(c) + 0.5) / vec2(size));
 #else
