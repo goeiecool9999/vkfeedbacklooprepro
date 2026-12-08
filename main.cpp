@@ -104,6 +104,8 @@ struct Config
   bool toggle = false;           // TOGGLE=1: disable/enable the feedback loop around the in-pass barrier (needs DYNSTATE=1)
   int barrierMode = 0;           // BARRIER: 0 = memory barrier, 1 = image barrier (GENERAL-like, same layout), 2 = none (negative control)
   int layers = 8;                // LAYERS: number of overlapping layers of 10x10 quads, one barrier after each layer
+  int grid = 10;                 // GRID: quads per row/column in each layer (1 = a single quad per layer)
+  int scalePct = 18;             // SCALE: quad edge length in percent of clip space (200 = full screen when GRID=1)
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
 };
 
@@ -151,7 +153,9 @@ int main()
   cfg.barrierMode = envInt("BARRIER", 0);
   cfg.layers = envInt("LAYERS", 8);
   cfg.frames = envInt("FRAMES", 0);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers);
+  cfg.grid = std::max(1, envInt("GRID", 10));
+  cfg.scalePct = envInt("SCALE", 18);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -1015,7 +1019,7 @@ int main()
     // records layers x (10x10 non-overlapping quads); consecutive layers overlap, so every layer depends on the previous one
     auto recordLayers = [&](bool feedback)
     {
-      const int gridSize = 10;
+      const int gridSize = cfg.grid;
       const float cellSize = 2.0f / gridSize;
       for (int layer = 0; layer < cfg.layers; layer++)
       {
@@ -1026,7 +1030,7 @@ int main()
             float pc[3] = {
               -1.0f + col * cellSize + cellSize * 0.5f + (layer % 4) * 0.023f,
               -1.0f + row * cellSize + cellSize * 0.5f + (layer / 4) * 0.017f,
-              0.18f
+              cfg.scalePct / 100.0f
             };
             vkCmdPushConstants(cmdBuf, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), pc);
             vkCmdDraw(cmdBuf, 4, 1, 0, 0);
