@@ -106,6 +106,7 @@ struct Config
   int layers = 8;                // LAYERS: number of overlapping layers of 10x10 quads, one barrier after each layer
   int grid = 10;                 // GRID: quads per row/column in each layer (1 = a single quad per layer)
   int scalePct = 18;             // SCALE: quad edge length in percent of clip space (200 = full screen when GRID=1)
+  int mix = 0;                   // MIX=1: odd layers use additive blending with the feedback loop disabled instead of reading in the shader
   int frames = 0;                // FRAMES: exit after N frames (0 = run forever)
 };
 
@@ -153,9 +154,10 @@ int main()
   cfg.barrierMode = envInt("BARRIER", 0);
   cfg.layers = envInt("LAYERS", 8);
   cfg.frames = envInt("FRAMES", 0);
+  cfg.mix = envInt("MIX", 0);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
@@ -839,6 +841,15 @@ int main()
   VkPipeline truth_pipeline;
   VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphics_pipeline_create_info, nullptr, &truth_pipeline));
 
+  // same blending shader, but usable inside the feedback pass (does not read the attachment in the shader)
+  graphics_pipeline_create_info.renderPass = cfg.dynamicRendering ? VK_NULL_HANDLE : feedbackloopLayoutPass;
+  graphics_pipeline_create_info.pNext = cfg.dynamicRendering ? (const void*)&rendering_create_info : nullptr;
+  graphics_pipeline_create_info.pDynamicState = cfg.dynamicState ? &dynamic_state_create_info : nullptr;
+  VkPipeline blend_in_feedback_pipeline;
+  VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphics_pipeline_create_info, nullptr, &blend_in_feedback_pipeline));
+  graphics_pipeline_create_info.pNext = nullptr;
+  graphics_pipeline_create_info.pDynamicState = nullptr;
+
   VkSamplerCreateInfo copy_sampler_create_info =
     {
     .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1023,6 +1034,13 @@ int main()
       const float cellSize = 2.0f / gridSize;
       for (int layer = 0; layer < cfg.layers; layer++)
       {
+        if (feedback && cfg.mix)
+        {
+          const bool blendLayer = layer & 1;
+          vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, blendLayer ? blend_in_feedback_pipeline : feedback_pipeline);
+          if (cfg.dynamicState)
+            pfnSetFeedbackLoopEnable(cmdBuf, blendLayer ? 0 : VK_IMAGE_ASPECT_COLOR_BIT);
+        }
         for (int row = 0; row < gridSize; ++row)
         {
           for (int col = 0; col < gridSize; ++col)
