@@ -551,6 +551,7 @@ int main()
   {
     fbAtts[i] = attachmentDescription;
     fbRefs[i] = backbuffer;
+    fbRefs[i].attachment = i;
     if (i > 0)
     {
       fbAtts[i].format = kExtraColorFormat;
