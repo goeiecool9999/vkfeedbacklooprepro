@@ -164,8 +164,8 @@ static float halfToFloat(uint16_t h)
 }
 
 constexpr VkFormat kBackingFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-const int windowWidth = 512;
-const int windowHeight = 512;
+int windowWidth = 512;
+int windowHeight = 512;
 
 int main()
 {
@@ -191,9 +191,13 @@ int main()
   cfg.shiftX = envInt("SHIFTX", 0);
   cfg.shiftY = envInt("SHIFTY", 0);
   cfg.cemuBarrier = envInt("CEMUBAR", 0);
+  // SIZE=WxH (e.g. SIZE=1920x1080): larger render area so RADV's GFX9 binning splits the pass into multiple bins
+  if (const char* sizeEnv = getenv("SIZE"))
+    if (sscanf(sizeEnv, "%dx%d", &windowWidth, &windowHeight) != 2)
+      fprintf(stderr, "ignoring malformed SIZE=%s\n", sizeEnv);
   cfg.grid = std::max(1, envInt("GRID", 10));
   cfg.scalePct = envInt("SCALE", 18);
-  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d HALVES=%d OVERLAP=%d DISCARD=%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY, cfg.halves, cfg.overlap, cfg.discardPx);
+  printf("config: DYNREND=%d DYNSTATE=%d TOGGLE=%d BARRIER=%d LAYERS=%d GRID=%d SCALE=%d MIX=%d FLBIT=%d MRT=%d DEPTH=%d SWZ=%d SAMPLER=%d INDEXED=%d REBIND=%d CEMUBAR=%d MASKSLOT=%d SHIFTX=%d SHIFTY=%d HALVES=%d OVERLAP=%d DISCARD=%d SIZE=%dx%d\n", cfg.dynamicRendering, cfg.dynamicState, cfg.toggle, cfg.barrierMode, cfg.layers, cfg.grid, cfg.scalePct, cfg.mix, cfg.flBit, cfg.mrt, cfg.depth, cfg.swz, cfg.pointSampler, cfg.indexed, cfg.rebind, cfg.cemuBarrier, cfg.maskSlot, cfg.shiftX, cfg.shiftY, cfg.halves, cfg.overlap, cfg.discardPx, windowWidth, windowHeight);
 
   SDL_Init(SDL_INIT_VIDEO);
   SDL_Window* win = SDL_CreateWindow("feedbackloop repro", windowWidth, windowHeight, SDL_WINDOW_VULKAN);
